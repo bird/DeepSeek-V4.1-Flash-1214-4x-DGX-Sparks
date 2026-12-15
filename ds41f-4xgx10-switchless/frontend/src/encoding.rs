@@ -1153,8 +1153,8 @@ fn match_tool_name(s: &str) -> Option<String> {
     None
 }
 
-/// `^ name="(.*?)" string="(true|false)">(.*?)<$` with DOTALL.
-fn match_param(s: &str) -> Option<(String, String, String)> {
+/// The first matching header fixes the key and how the value is serialized.
+fn param_header(s: &str) -> Option<(&str, &str, &str)> {
     let rest = s.strip_prefix(" name=\"")?;
     let mut from = 0;
     while let Some(p) = rest[from..].find("\" string=\"") {
@@ -1162,20 +1162,39 @@ fn match_param(s: &str) -> Option<(String, String, String)> {
         let after = &rest[name_end + 10..];
         for flag in ["true", "false"] {
             if let Some(v) = after.strip_prefix(flag).and_then(|x| x.strip_prefix("\">")) {
-                // lazy value up to a '<' that ends the string (or precedes a final newline)
-                let mut q = 0;
-                while let Some(k) = v[q..].find('<') {
-                    let at = q + k;
-                    if at + 1 == v.len() || (at + 2 == v.len() && v.ends_with('\n')) {
-                        return Some((rest[..name_end].to_string(), flag.to_string(), v[..at].to_string()));
-                    }
-                    q = at + 1;
-                }
+                return Some((&rest[..name_end], flag, v));
             }
         }
         from = name_end + 1;
     }
     None
+}
+
+/// `^ name="(.*?)" string="(true|false)">(.*?)<$` with DOTALL.
+fn match_param(s: &str) -> Option<(String, String, String)> {
+    let (name, flag, raw) = param_header(s)?;
+    let value = raw.strip_suffix('<').or_else(|| raw.strip_suffix("<\n"))?;
+    Some((name.to_string(), flag.to_string(), value.to_string()))
+}
+
+/// Check exactly one value iteratively, without Value's depth limit or reserved number key.
+fn valid_typed_json(value: &str) -> bool {
+    if serde_json::from_str::<serde::de::IgnoredAny>(value).is_err() {
+        return false;
+    }
+    // IgnoredAny checks hex digits but accepts lone UTF-16 surrogates. If any are
+    // possible, check string tokens (including keys) with serde's Unicode rules.
+    if value.contains(r"\ud") || value.contains(r"\uD") {
+        let mut rest = value;
+        while let Some(start) = rest.find('"') {
+            let mut token = serde_json::Deserializer::from_str(&rest[start..]).into_iter::<String>();
+            if !matches!(token.next(), Some(Ok(_))) {
+                return false;
+            }
+            rest = &rest[start + token.byte_offset()..];
+        }
+    }
+    true
 }
 
 /// encoding.py parse_tool_calls: (new index, last stop, [(name, arguments json)]).
@@ -1334,8 +1353,12 @@ pub struct StreamParser {
     name: String,
     args: Vec<(String, String, String)>,
     tools: bool,
+    pub(crate) incremental_tools: bool,
     pub saw_eos: bool,
 }
+
+mod arguments;
+pub(crate) use arguments::ArgumentStream;
 
 impl StreamParser {
     pub fn new(mode: ThinkingMode) -> Self {
@@ -1359,8 +1382,17 @@ impl StreamParser {
             calls: 0,
             name: String::new(),
             args: Vec::new(),
+            incremental_tools: false,
             saw_eos: false,
         }
+    }
+
+    pub(crate) fn tool_block_closed(&self) -> bool {
+        self.phase == Phase::AfterCalls || (self.phase == Phase::Done && self.saw_eos)
+    }
+
+    pub(crate) fn has_pending_parameter(&self) -> bool {
+        self.phase == Phase::Param
     }
 
     pub fn tool_calls_seen(&self) -> usize {
@@ -1591,7 +1623,11 @@ impl StreamParser {
                             self.fail(out);
                             continue;
                         };
-                        if self.args.iter().any(|(k, _, _)| *k == pname) {
+                        // A typed parameter is inserted verbatim, not quoted. Check
+                        // it on its own so it cannot inject a sibling property.
+                        if (self.incremental_tools && flag == "false" && !valid_typed_json(&value))
+                            || self.args.iter().any(|(k, _, _)| *k == pname)
+                        {
                             self.fail(out);
                             continue;
                         }

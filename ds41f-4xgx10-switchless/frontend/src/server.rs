@@ -862,6 +862,7 @@ impl Gen {
     /// Feed engine events until something can be sent. Returns the deltas and, at the end, the
     /// finish reason and usage.
     async fn next(&mut self, out: &mut Vec<Delta>) -> Option<Result<End, String>> {
+        let incremental = self.parser.incremental_tools;
         loop {
             let ev = match self.rx.recv().await {
                 Some(ev) => ev,
@@ -912,7 +913,7 @@ impl Gen {
                             }
                         }
                     }
-                    if !out.is_empty() {
+                    if !out.is_empty() || (incremental && self.parser.has_pending_parameter()) {
                         return None;
                     }
                 }
@@ -928,6 +929,9 @@ impl Gen {
                     if self.stopped.is_none() {
                         self.flush(out);
                     }
+                    // finish() tolerates partial DSML for text fallback. Once a
+                    // stream can have exposed a call, require an actual block end.
+                    let closed = self.parser.tool_block_closed();
                     self.parser.finish(out);
                     let finish = if self.parser.tool_calls_seen() > 0 {
                         Finish::ToolCalls
@@ -988,6 +992,11 @@ impl Gen {
                         if total > ttft { usage.completion as f64 / (total - ttft) } else { 0.0 }
                     );
                     let stop_sequence = if finish == Finish::Stop { self.stopper.matched().map(str::to_string) } else { None };
+                    if incremental && finish == Finish::ToolCalls
+                        && (!closed || d.reason != DoneReason::Stop || !d.error.is_empty())
+                    {
+                        return Some(Err("incomplete streamed tool block".into()));
+                    }
                     return Some(Ok(End { finish, usage, stop_sequence }));
                 }
             }
@@ -1323,12 +1332,18 @@ async fn chat(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> R
     // A request with inline images is megabytes: each copy is freed when its last reader is done,
     // rather than held until the answer ends. The body's bytes are not needed once parsed.
     drop(body);
+    let incremental = ordinary_tool_stream(&req);
     let Admitted { p, req, pass, received_at } = match admit(&app, req, None, received_at).await {
         Ok(a) => a,
         Err(e) => return e.response(),
     };
     if p.stream {
-        let wire = OpenAiWire { id: format!("chatcmpl-{}", app.random_hex(24)), created: now_secs(), include_usage: p.include_usage, app: app.clone() };
+        let wire = OpenAiWire {
+            id: format!("chatcmpl-{}", app.random_hex(24)), created: now_secs(),
+            include_usage: p.include_usage, app: app.clone(),
+            arguments: (p.tools && incremental).then(crate::encoding::ArgumentStream::default),
+            pending: None,
+        };
         return stream(app, p, req, pass, received_at, wire);
     }
     let mut gen = match start(&app, &p, pass.expect("a request that is not a stream has passed the gate"), received_at).await {
@@ -1382,6 +1397,12 @@ pub(crate) trait Wire: Send + 'static {
     fn start(&mut self, prompt_tokens: usize) -> Vec<Event>;
     /// Emitted for each parsed piece of the model's output.
     fn delta(&mut self, d: Delta) -> Vec<Event>;
+    fn incremental(&self) -> bool { false }
+    /// By default only complete calls are visible. The OpenAI stream can also
+    /// report a prefix between engine batches, before the next Delta exists.
+    fn batch(&mut self, out: &mut Vec<Delta>, _parser: &StreamParser) -> Result<Vec<Event>, &'static str> {
+        Ok(out.drain(..).flat_map(|d| self.delta(d)).collect())
+    }
     /// Emitted when generation ends cleanly.
     fn finish(&mut self, end: &End) -> Vec<Event>;
     /// Emitted if the stream fails while waiting at the gate, starting, or mid-generation.
@@ -1392,15 +1413,41 @@ pub(crate) trait Wire: Send + 'static {
     }
 }
 
+// Keep checked requests on the complete-call path, including when the
+// frontend is used directly rather than behind a validating gateway.
+fn ordinary_tool_stream(req: &Value) -> bool {
+    req["stream"] == true
+        && (req["tool_choice"].is_null() || req["tool_choice"] == "auto")
+        && (req["parallel_tool_calls"].is_null() || req["parallel_tool_calls"] == true)
+        && (req["response_format"].is_null() || req["response_format"]["type"] == "text")
+        && req["tools"].as_array().is_some_and(|tools| tools.iter().all(|tool| {
+            let strict = &tool["function"]["strict"];
+            strict.is_null() || strict == false
+        }))
+}
+
 /// OpenAI's chat.completion.chunk stream, ended by `[DONE]`.
 struct OpenAiWire {
     app: Arc<App>,
     id: String,
     created: u64,
     include_usage: bool,
+    arguments: Option<crate::encoding::ArgumentStream>,
+    // Hold the final suffix until the next call starts or the engine
+    // successfully terminates the block. Never close an abandoned last call.
+    pending: Option<Event>,
 }
 
 impl OpenAiWire {
+    fn call(&self, index: usize, name: &str, args: String) -> Event {
+        let call = tool_call_json(self.app.cfg.encoding, Some(index), self.app.random_hex(24), name, args);
+        self.chunk(json!({"tool_calls": [call]}), None)
+    }
+
+    fn continuation(&self, index: usize, args: &str) -> Event {
+        self.chunk(json!({"tool_calls": [{"index": index, "function": {"arguments": args}}]}), None)
+    }
+
     fn chunk(&self, delta: Value, finish: Option<&str>) -> Event {
         let v = json!({"id": self.id, "object": "chat.completion.chunk", "created": self.created, "model": self.app.cfg.model_name,
                        "choices": [{"index": 0, "delta": delta, "logprobs": null, "finish_reason": finish}]});
@@ -1416,14 +1463,47 @@ impl Wire for OpenAiWire {
         let delta = match d {
             Delta::Reasoning(s) => json!({"reasoning_content": s}),
             Delta::Content(s) => json!({"content": s}),
-            Delta::ToolCall(i, name, args) => {
-                json!({"tool_calls": [tool_call_json(self.app.cfg.encoding, Some(i), self.app.random_hex(24), &name, args)]})
-            }
+            Delta::ToolCall(i, name, args) => return vec![self.call(i, &name, args)],
         };
         vec![self.chunk(delta, None)]
     }
+    fn incremental(&self) -> bool { self.arguments.is_some() }
+    fn batch(&mut self, out: &mut Vec<Delta>, parser: &StreamParser) -> Result<Vec<Event>, &'static str> {
+        let mut events = Vec::new();
+        for d in out.drain(..) {
+            if let Some(args) = &mut self.arguments {
+                if let Delta::ToolCall(i, name, full) = d {
+                    events.extend(self.pending.take());
+                    self.pending = Some(if let Some(rest) = args.complete(&full)? {
+                        self.continuation(i, rest)
+                    } else {
+                        self.call(i, &name, full)
+                    });
+                    continue;
+                } else if args.started() || self.pending.is_some() {
+                    // A malformed invoke cannot be retracted as ordinary content.
+                    return Err("incomplete streamed tool call");
+                }
+            }
+            events.extend(self.delta(d));
+        }
+        if let Some(args) = &mut self.arguments {
+            let first = !args.started();
+            if let Some((index, name, piece)) = args.advance(parser) {
+                if first {
+                    events.extend(self.pending.take());
+                    events.push(self.call(index, name, piece));
+                } else {
+                    events.push(self.continuation(index, &piece));
+                }
+            }
+        }
+        Ok(events)
+    }
     fn finish(&mut self, end: &End) -> Vec<Event> {
-        let mut events = vec![self.chunk(json!({}), Some(end.finish.as_str()))];
+        let mut events = Vec::new();
+        events.extend(self.pending.take());
+        events.push(self.chunk(json!({}), Some(end.finish.as_str())));
         if self.include_usage {
             let v = json!({"id": self.id, "object": "chat.completion.chunk", "created": self.created,
                            "model": self.app.cfg.model_name, "choices": [], "usage": end.usage.json()});
@@ -1433,7 +1513,13 @@ impl Wire for OpenAiWire {
         events
     }
     fn error(&mut self, e: &ApiError) -> Vec<Event> {
-        vec![Event::default().data(e.json().to_string()), Event::default().data("[DONE]")]
+        let mut body = e.json();
+        // EOF-like errors can make clients recover an earlier parallel call as a success.
+        // A streamed call stays started or has its final suffix pending until finish.
+        if self.pending.is_some() || self.arguments.as_ref().is_some_and(|args| args.started()) {
+            body["error"]["message"] = json!("dsfront discarded the tool call.");
+        }
+        vec![Event::default().data(body.to_string()), Event::default().data("[DONE]")]
     }
 }
 
@@ -1482,28 +1568,37 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
                 return;
             }
         };
+        gen.parser.incremental_tools = wire.incremental();
         dump(&app, &req, &p, &gen);
         if !send_all(&tx, wire.start(gen.prompt_ids.len())).await {
             return;
         }
         let mut out = Vec::new();
         loop {
-            let end = gen.next(&mut out).await;
-            for d in out.drain(..) {
-                if !send_all(&tx, wire.delta(d)).await {
-                    return; // client gone; dropping gen cancels the request
+            let end = tokio::select! {
+                _ = tx.closed() => return, // dropping gen cancels even a silent request
+                end = gen.next(&mut out) => end,
+            };
+            if let Some(Err(e)) = end {
+                send_all(&tx, wire.error(&ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e))).await;
+                break;
+            }
+            match wire.batch(&mut out, &gen.parser) {
+                Ok(events) => {
+                    if !send_all(&tx, events).await {
+                        return;
+                    }
+                }
+                Err(message) => {
+                    // Cancel generation before a full SSE queue can block the error response.
+                    drop(gen);
+                    send_all(&tx, wire.error(&ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", message))).await;
+                    return;
                 }
             }
-            match end {
-                None => continue,
-                Some(Ok(end)) => {
-                    send_all(&tx, wire.finish(&end)).await;
-                    break;
-                }
-                Some(Err(e)) => {
-                    send_all(&tx, wire.error(&ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "server_error", e))).await;
-                    break;
-                }
+            if let Some(Ok(end)) = end {
+                send_all(&tx, wire.finish(&end)).await;
+                break;
             }
         }
     });
@@ -1515,6 +1610,24 @@ pub(crate) fn stream<W: Wire>(app: Arc<App>, p: Prepared, req: Value, pass: Opti
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn incremental_arguments_only_for_ordinary_streams() {
+        let auto = json!({"stream": true, "tools": [{"type":"function", "function":{"name":"write"}}]});
+        assert!(ordinary_tool_stream(&auto));
+        for (key, value) in [
+            ("stream", json!(false)), ("tool_choice", json!("none")), ("tool_choice", json!("required")),
+            ("tool_choice", json!({"function":{"name":"write"}})), ("parallel_tool_calls", json!(false)),
+            ("response_format", json!({"type":"json_schema"})), ("response_format", json!({"type":"json_object"})),
+        ] {
+            let mut req = auto.clone();
+            req[key] = value;
+            assert!(!ordinary_tool_stream(&req), "{req}");
+        }
+        let mut req = auto;
+        req["tools"][0]["function"]["strict"] = json!(true);
+        assert!(!ordinary_tool_stream(&req));
+    }
 
     #[test]
     fn context_share_holds_prompt_and_tokens_until_dropped() {
